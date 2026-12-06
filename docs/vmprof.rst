@@ -60,7 +60,8 @@ After ``-m vmprof`` you can specify some options:
 * ``-p period`` - seconds between profile runs, sets the profiling frequency.
   The value must be between 1e-6 and 1.0, and should not result in a round
   number when converted to Hz to avoid aliasing problems. Default is 0.00099
-  which results in ~1kHz.
+  which results in ~1kHz. On Linux, a shorter period gives no more samples;
+  see `Sampling period`_.
 
 * ``-n`` - enable all C frames, only useful if you have a debug build of
   PyPy or CPython.
@@ -84,6 +85,8 @@ Example `config.ini` file::
   lines = True
 
 
+.. _api:
+
 API
 ===
 
@@ -93,14 +96,41 @@ but consider it unstable. The current API usage is as follows:
 Module level functions
 ----------------------
 
-* ``vmprof.enable(fileno, period=0.00099, memory=False)`` - enable writing ``vmprof`` data to a
-  file described by a fileno file descriptor. Period is in float seconds. The
-  minimal available resolution is around 1ms, we're working on improving that
-  (note the default is 0.99ms). Passing ``memory=True`` will provide additional
-  data in the form of total RSS of the process memory interspersed with
-  tracebacks.
+* ``vmprof.enable(fileno, period=0.00099, memory=False, lines=False,
+  native=None, real_time=False)`` - start writing ``vmprof`` data to the file
+  with file descriptor ``fileno``. When ``native`` is on, the file must be
+  opened for reading as well as writing (e.g. ``open(path, 'w+b')``).
+
+  * ``period`` - seconds between samples, as a float. It must be at least
+    1e-6 and less than 1.0. The default of 0.99 ms is about 1 kHz. See
+    `Sampling period`_ before making it shorter.
+
+  * ``memory`` - also record the total RSS of the process with each sample.
+
+  * ``lines`` - also record the line being run in each Python frame, not just
+    the function. This adds some overhead. It is not supported on PyPy, where
+    it is ignored with a warning.
+
+  * ``native`` - also record the C frames between the Python frames, using
+    libunwind, so that time spent in C extensions, cffi calls and the
+    interpreter shows up with C function names. The default ``None`` turns it
+    on for Linux and Mac OS X. On Windows it is not available and passing
+    ``True`` raises ``ValueError``.
+
+  * ``real_time`` - sample wall-clock time instead of CPU time. See
+    `Real-time mode`_. Only available on Linux and Mac OS X.
 
 * ``vmprof.disable()`` - finish writing vmprof data, disable the signal handler
+
+* ``vmprof.insert_real_time_thread(thread_id=0)`` - in real-time mode, add a
+  thread to the set of threads that are sampled. ``thread_id`` is a
+  ``threading`` thread ident; ``0`` means the calling thread. Returns the
+  number of registered threads, or -1 on failure. Raises ``ValueError`` if
+  vmprof is not enabled in real-time mode.
+
+* ``vmprof.remove_real_time_thread(thread_id=0)`` - in real-time mode, stop
+  sampling a thread. ``0`` means the calling thread. Returns the number of
+  registered threads, or -1 on failure. ``disable()`` removes all threads.
 
 * ``vmprof.read_profile(filename)`` - read vmprof data from
   ``filename`` and return ``Stats`` instance.
@@ -135,33 +165,137 @@ Tree is made of Nodes, each node supports at least the following interface:
 * ``node.walk(callback)`` - call a callable of form ``callback(root)`` that will
   be invoked on each node
 
-Why a new profiler?
-===================
+Real-time mode
+--------------
 
-There is a variety of python profilers on the market: `CProfile`_ is the one
-bundled with CPython, which together with `lsprofcalltree.py`_ provides good
-info and decent visualization; `plop`_ is an example of statistical profiler.
+By default vmprof samples CPU time. The kernel sends ``SIGPROF`` after the
+process has used ``period`` seconds of CPU (``setitimer(ITIMER_PROF)``), so a
+thread that is sleeping or waiting for I/O is never sampled.
 
-We wanted a profiler with the following characteristics:
+With ``real_time=True`` vmprof samples wall-clock time instead. It uses
+``setitimer(ITIMER_REAL)``, and on each ``SIGALRM`` it sends the signal on
+to every registered thread. Threads that are blocked are sampled too, which
+shows where a program waits, not only where it computes. Only registered
+threads are sampled: the thread that calls ``enable()`` is registered
+automatically, and other threads must call ``insert_real_time_thread()``.
 
-* Minimal overhead, small enough that enabling the profiler in production is a
-  viable option. Ideally the overhead should be in the range 1-5%, with the
-  possibility to tune it for more accurate measurments
+Real-time mode is only available from the API, not from ``python -m vmprof``.
 
-* Ability to display a full stack of calls, so it can show how much time was
-  spent in a function, including all its children
+Sampling period
+---------------
 
-* Good integration with PyPy: in particular, it must be aware of the
-  underlying JIT, and be able to show how much time is spent inside JITted
-  code, Garbage collector and normal intepretation.
+In CPU-time mode, Linux checks the timer only on each scheduler tick, so you
+get at most ``CONFIG_HZ`` samples per second of CPU time, usually 1000 or less.
+A ``period`` shorter than 1 ms gives no more samples. Real-time mode uses
+high-resolution timers and can sample much faster.
 
-None of the existing solutions satisfied our requirements, hence we decided to
-create our own profiler. In particular, cProfile is slow on PyPy, does not
-understand the JITted code very well and is shown in the JIT traces.
+Sampling faster is risky. Each sample runs a signal handler that walks the
+stack and writes it to the profile, and the program is stopped while it
+runs. The overhead grows in proportion to the rate. In real-time mode it also
+grows with the number of registered threads, since each one is signalled.
+With ``native=True`` the handler unwinds the C stack with libunwind, and one
+sample can take longer than 100 µs. If the period is shorter than the time
+the handler takes, the program livelocks: it hardly runs at all, while the
+profile file grows by hundreds of megabytes a minute. On PyPy with
+``native=True`` and ``real_time=True``, a period of 0.25 ms worked but 0.1 ms
+livelocked. Stay at the default period unless you need more samples, and
+check the overhead before going below about 0.25 ms.
 
-.. _`CProfile`: https://docs.python.org/3/library/profile.html
-.. _`lsprofcalltree.py`: https://pypi.python.org/pypi/lsprofcalltree
-.. _`plop`: https://github.com/bdarnell/plop
+Why vmprof?
+===========
+
+vmprof was started when the choice was between deterministic profilers like
+`cProfile`_, which distort the program they measure and are slow on PyPy, and
+C-level samplers that only see the interpreter loop. That has changed: today
+there are several good sampling profilers for Python. The ones most worth
+comparing are `Tachyon`_, `py-spy`_ and Linux `perf`_. Where they differ is
+how they see two kinds of code: Python code, run by an interpreter or a JIT,
+and native code, i.e. C extensions and the interpreter itself.
+
+Tachyon
+-------
+
+Tachyon (``python -m profiling.sampling``) is the sampling profiler in the
+CPython standard library since 3.15. It runs in a separate process and reads
+the target's Python frames out of its memory, so it adds almost no overhead to
+the target and can attach to a process that is already running. It has many
+views: wall, CPU, GIL and exception modes, async-aware stacks, flame graphs,
+line heatmaps and Firefox Profiler output.
+
+Tachyon only profiles CPython 3.15 and newer, and the profiling process must
+be the same minor version as the target process. It does not support PyPy. Native code shows up only as a synthetic
+``<native>`` frame marking the point where Python called into C, with no C
+function names. Attaching to a running process needs ptrace rights (root or
+``CAP_SYS_PTRACE`` on Linux, root on macOS).
+
+py-spy
+------
+
+`py-spy`_ is an out-of-process sampler written in Rust and uses the same
+approach as Tachyon. It supports a much wider range of CPython versions, from
+2.3 onwards, and does not need to match the target's version. With
+``--native`` it unwinds the C stack as well and merges it with the Python
+stack, so C extension and Cython functions appear by name. This works on
+Linux and Windows but not on macOS. It does not support PyPy, and attaching
+needs the same privileges as Tachyon.
+
+perf
+----
+
+`perf`_ samples the whole system from the kernel, so it sees native code
+best: C extensions, shared libraries, the interpreter and kernel time, all
+with real symbols. On its own it does not understand Python. Every Python
+function looks like the same ``_PyEval_EvalFrameDefault`` frame. CPython 3.12
+added ``-X perf``, which runs each Python function through a small
+trampoline and writes a perf map file so that perf can name them. CPython
+3.13 added ``-X perf_jit``, which uses DWARF unwinding instead. These need
+the interpreter to be started with the option, and it changes how it runs.
+perf only works on Linux and usually needs ``perf_event_paranoid`` lowered or
+root. On PyPy, code generated by the JIT is just unnamed memory to perf.
+
+Where vmprof fits
+-----------------
+
+vmprof runs inside the profiled process. A timer signal interrupts the
+program and the handler records the current stack. It reads the Python frame
+chain the same way the out-of-process tools do, so Python frames are named
+correctly without any interpreter option. This gives vmprof two things the
+other tools lack:
+
+* **PyPy and its JIT.** vmprof is the profiler PyPy supports. The handler
+  recognises frames of JIT-compiled code, interpreted code and the garbage
+  collector and labels them. Together with the :doc:`jitlog <jitlog>` it can
+  link a hot function to the trace the JIT made of it. Tachyon and py-spy do
+  not support PyPy, and perf cannot name its JIT code.
+
+* **Native and Python frames in one stack, without extra privileges.** On
+  Linux and macOS, vmprof uses libunwind to walk the C stack in the signal
+  handler and interleaves it with the Python stack. You see which C
+  functions an extension spent its time in and which Python code called it.
+  py-spy ``--native`` does the same, but needs ptrace rights and does not work
+  on macOS. Tachyon shows only a ``<native>`` placeholder. perf has the native
+  detail, but on CPython it needs ``-X perf`` or ``-X perf_jit`` to name
+  Python frames and does not work on PyPy.
+
+vmprof also supports CPython 3.10 to 3.14, which Tachyon does not. It can
+record process memory (RSS) along with each sample. It can be turned on and
+off from inside the program with :ref:`its API <api>`, so it can profile one
+part of a long-running service.
+
+The cost of running in-process is that vmprof cannot attach to a process
+that is already running. The program has to be started with
+``python -m vmprof`` or call ``vmprof.enable()``. The signal handler also adds
+a small overhead to the program, a few percent at the default 1 kHz rate. If
+you are on CPython 3.15 and only care about Python-level time, or need to
+inspect a process that is already running, Tachyon or py-spy is the simpler
+choice. If you are on PyPy, need the native frames of C extensions together
+with the Python code that called them, or cannot get ptrace or perf rights,
+vmprof is the right tool.
+
+.. _`cProfile`: https://docs.python.org/3/library/profile.html
+.. _`Tachyon`: https://docs.python.org/3/library/profiling.sampling.html
+.. _`py-spy`: https://github.com/benfred/py-spy
+.. _`perf`: https://docs.python.org/3/howto/perf_profiling.html
 
 How does it work?
 =================
