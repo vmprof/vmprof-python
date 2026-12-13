@@ -141,6 +141,37 @@ def test_enable_disable():
     d = dict(stats.top_profile())
     assert d[foo_full_name] > 0
 
+def test_spans():
+    import struct
+    import threading
+    with vmprof.span('disabled') as span_id:
+        assert span_id == 0
+    tmpfile = tempfile.NamedTemporaryFile(delete=False)
+    vmprof.enable(tmpfile.fileno())
+    try:
+        with vmprof.span('outer') as outer:
+            # longer than fits into one buffer, gets cut
+            with vmprof.span(u'z' * 10000) as inner:
+                function_foo()
+        with pytest.raises(ValueError):
+            with vmprof.span('exception'):
+                raise ValueError
+    finally:
+        vmprof.disable()
+    tmpfile.close()
+    # the ids come from the C side, starting at 1 in every profile
+    assert (outer, inner) == (1, 2)
+    stats = read_profile(tmpfile.name)
+    assert stats.spans[1].name == 'outer'
+    assert stats.spans[2].name == u'z' * (8192 - 8 - 2 - 8 - 3 * struct.calcsize('l'))
+    assert stats.spans[3].stop is not None
+    assert (stats.spans[1].thread_id == stats.spans[2].thread_id ==
+            threading.current_thread().ident)
+    assert stats.spans[1].start <= stats.spans[2].start
+    assert stats.spans[2].stop <= stats.spans[1].stop
+    d = dict(stats.for_span(2).top_profile())
+    assert d[foo_full_name] > 0
+
 def test_start_end_time():
     prof = vmprof.Profiler()
     before_profile = datetime.now()
@@ -204,6 +235,7 @@ def test_multithreaded():
         pytest.skip("not supported on pypy just yet")
     if sys.platform == 'win32':
         pytest.skip("skip in windows for now") # XXX
+    import struct
     import threading
     finished = []
 
@@ -278,6 +310,7 @@ def test_vmprof_real_time():
     ( True,  True),
 ])
 def test_vmprof_real_time_threaded(insert_foo, remove_bar):
+    import struct
     import threading
     prof = vmprof.Profiler()
     wait = 0.5
@@ -302,6 +335,7 @@ def test_vmprof_real_time_threaded(insert_foo, remove_bar):
     ( True,  True),
 ])
 def test_insert_other_real_time_thread(insert_foo, remove_bar):
+    import struct
     import threading
     prof = vmprof.Profiler()
     wait = 0.5
@@ -326,6 +360,7 @@ def test_insert_other_real_time_thread(insert_foo, remove_bar):
 @pytest.mark.skipif("'__pypy__' in sys.builtin_module_names")
 @pytest.mark.skipif("sys.platform == 'win32'")
 def test_vmprof_real_time_many_threads():
+    import struct
     import threading
     prof = vmprof.Profiler()
     wait = 0.5
@@ -358,6 +393,7 @@ def test_vmprof_real_time_threads_exit():
     # segfaulted.  Enough threads that glibc unmaps some of their stacks
     # instead of caching them, and a slow timer: sampling threads while
     # they start or exit at a high rate hits a different, older problem.
+    import struct
     import threading
     prof = vmprof.Profiler()
     with prof.measure(period=0.01, real_time=True):

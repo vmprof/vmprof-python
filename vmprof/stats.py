@@ -25,15 +25,20 @@ class Stats(object):
         self.n_samples = len(profiles)
         self.expected_samples = sum(p[1] for p in profiles)
         # kludgy, state is optional. stats should only take state as input
+        self.state = state
         if state:
             self.profile_lines = state.profile_lines
             self.profile_memory = state.profile_memory
             self.lost_time = state.lost_time
+            self.spans = state.spans
+            self.sample_times = state.sample_times
         else:
             # unknown, for tests only
             self.profile_lines = False
             self.profile_memory = False
             self.lost_time = 0.0
+            self.spans = {}
+            self.sample_times = []
         self.generate_top()
         if jit_frames is None:
             jit_frames = set()
@@ -44,6 +49,20 @@ class Stats(object):
         self.meta = meta or {}
         self.start_time = start_time
         self.end_time = end_time
+
+    def for_span(self, span_id):
+        """ Stats of only the samples taken while the span with this id
+        was open, see vmprof.span(). """
+        span = self.spans[span_id]
+        if span.start is None or span.stop is None:
+            raise ValueError("span %d is incomplete" % span_id)
+        selected = [(p, t) for p, t in zip(self.profiles, self.sample_times)
+                    if span.start <= t <= span.stop]
+        stats = Stats([p for p, t in selected], self.adr_dict,
+                      self.jit_frames, self.interp, self.meta,
+                      self.start_time, self.end_time, self.state)
+        stats.sample_times = [t for p, t in selected]
+        return stats
 
     def get_runtime_in_microseconds(self):
         if self.start_time is None or self.end_time is None:

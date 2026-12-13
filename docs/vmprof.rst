@@ -143,12 +143,20 @@ Module level functions
   whereas windows has only two states for the counter (0 and 1).
   This may change in future.
 
+* ``with vmprof.span(name):`` - mark a named interval in the profile, the
+  ``with`` gives its id. Without an enabled profiler the id is 0 and nothing
+  is written.
+
 ``Stats`` object
 ----------------
 
 Stats object gives you an overview of data:
 
 * ``stats.get_tree()`` - Gives you a tree of objects
+
+* ``stats.spans`` - the spans by id, with ``name``, ``start``, ``stop`` and
+  ``thread_id`` (``threading.get_ident()`` of the thread that wrote it);
+  ``stats.for_span(id)`` gives the ``Stats`` of only the samples inside it
 
 ``Tree`` object
 ---------------
