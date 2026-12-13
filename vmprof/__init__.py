@@ -132,6 +132,22 @@ def remove_real_time_thread(thread_id=0):
     return _vmprof.remove_real_time_thread(thread_id)
 
 
+class span(object):
+    """ with vmprof.span('name') as span_id: ...  marks the block in the
+        profile, see Stats.for_span().  span_id is 0 and nothing is
+        written if vmprof is not enabled.
+    """
+
+    def __init__(self, name):
+        self.name = name
+
+    def __enter__(self):
+        self.span_id = _vmprof.start_span(self.name)
+        return self.span_id
+
+    def __exit__(self, *args):
+        _vmprof.stop_span(self.span_id)
+
 def is_enabled():
     """ Indicates if vmprof has already been enabled for this process.
         Returns True or False. None is returned if the state is unknown.

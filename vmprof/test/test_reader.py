@@ -6,7 +6,7 @@ from vmprof.reader import (FileReadError, MARKER_HEADER, MARKER_STACKTRACE,
         MARKER_TRAILER, MARKER_VIRTUAL_IP, VERSION_SAMPLE_TIME,
         VERSION_TIMESTAMP, VERSION_THREAD_ID, VERSION_MEMORY,
         VERSION_MODE_AWARE, VERSION_DURATION, PROFILE_MEMORY,
-        PROFILE_REAL_TIME)
+        PROFILE_REAL_TIME, VERSION_SPAN, MARKER_SPAN)
 from vmprof.profiler import read_profile
 from vmprof.test.test_run import (read_one_marker, read_header,
         BufferTooSmallError, FileObjWrapper)
@@ -58,7 +58,7 @@ def test_fileobj_wrapper():
 MS = 10**6 # nanoseconds in a millisecond
 
 def build_profile(samples, period_usec=1000, version=VERSION_SAMPLE_TIME,
-                  mode=0):
+                  mode=0, spans=()):
     """ A 64-bit little-endian profile of (trace, thread_id, timestamp_ns)
     samples, written the way src/vmprof_unix.c writes it. The timestamp
     is only written for version >= VERSION_SAMPLE_TIME.
@@ -82,6 +82,11 @@ def build_profile(samples, period_usec=1000, version=VERSION_SAMPLE_TIME,
             out.append(word(0)) # rss in kb
         if version >= VERSION_SAMPLE_TIME:
             out.append(struct.pack('<q', timestamp))
+    for subtype, timestamp, span_id, name in spans:
+        out.append(MARKER_SPAN + struct.pack('<Bqqq', subtype, timestamp,
+                                             span_id, 5))
+        if subtype == 0:
+            out.append(word(len(name)) + name)
     out.append(MARKER_TRAILER)
     if version >= VERSION_DURATION:
         out.append(word(0) + word(0) + b'\x00' * 8)
@@ -165,10 +170,10 @@ def test_sample_weights_two_threads():
 def test_newer_format_version_is_refused():
     # the header names the format version, so a file written by a newer
     # vmprof fails up front instead of being misparsed
-    with pytest.raises(FileReadError, match="version 8 is newer"):
-        read_profile(build_profile([([1], 7, 0)], version=VERSION_SAMPLE_TIME + 1))
+    with pytest.raises(FileReadError, match="version 9 is newer"):
+        read_profile(build_profile([([1], 7, 0)], version=VERSION_SPAN + 1))
     # the current version and every older one are fine
-    for version in range(VERSION_SAMPLE_TIME + 1):
+    for version in range(VERSION_SPAN + 1):
         read_profile(build_profile([([1], 7, 0)], version=version))
 
 def test_sample_weights_out_of_order():
@@ -182,3 +187,30 @@ def test_sample_weights_out_of_order():
     ]))
     assert weights(stats) == [1.0, 1.0, 1.0]
 
+
+def test_spans():
+    # span 1 covers the samples at 1, 2 and 3 ms, span 2 was never stopped
+    stats = read_profile(build_profile([
+        ([1, 2], 7, 0),
+        ([1, 2], 7, 1 * MS),
+        ([1, 3], 7, 2 * MS),
+        ([1, 3], 7, 3 * MS),
+        ([1, 2], 7, 4 * MS),
+    ], version=VERSION_SPAN, spans=[
+        (0, 1 * MS, 1, b'outer'),
+        (0, 2 * MS, 2, u'caf\xe9'.encode('utf-8')),
+        (1, 3 * MS, 1, None),
+    ]))
+    assert sorted(stats.spans) == [1, 2]
+    outer = stats.spans[1]
+    assert (outer.name, outer.start, outer.stop) == ('outer', 1 * MS, 3 * MS)
+    assert outer.thread_id == 5
+    assert stats.spans[2].name == u'caf\xe9'
+    assert stats.spans[2].stop is None
+    selected = stats.for_span(1)
+    assert selected.profiles == stats.profiles[1:4]
+    assert selected.sample_times == [1 * MS, 2 * MS, 3 * MS]
+    assert dict(selected.top_profile()) == {'foo': 3.0, 'bar': 1.0, 'baz': 2.0}
+    assert selected.get_tree().count == 3.0
+    with pytest.raises(ValueError):
+        stats.for_span(2)

@@ -17,6 +17,11 @@ MARKER_HEADER = b'\x05'
 MARKER_TIME_N_ZONE = b'\x06'
 MARKER_META = b'\x07'
 MARKER_NATIVE_SYMBOLS = b'\x08'
+MARKER_SPAN = b'\x09'
+
+# second byte of a MARKER_SPAN record
+SPAN_START = 0
+SPAN_STOP = 1
 
 
 VERSION_BASE = 0
@@ -28,6 +33,8 @@ VERSION_DURATION = 5
 VERSION_TIMESTAMP = 6
 # every stack sample ends with a 64-bit nanosecond timestamp
 VERSION_SAMPLE_TIME = 7
+# MARKER_SPAN records, see vmprof.span()
+VERSION_SPAN = 8
 
 PROFILE_MEMORY = 1
 PROFILE_LINES = 2
@@ -169,10 +176,10 @@ class LogReader(object):
         s = self.state
         fileobj = self.fileobj
         s.version, = struct.unpack("!h", fileobj.read(2))
-        if s.version > VERSION_SAMPLE_TIME:
+        if s.version > VERSION_SPAN:
             raise FileReadError("profile format version %d is newer than "
                                 "this reader supports (%d), please upgrade "
-                                "vmprof" % (s.version, VERSION_SAMPLE_TIME))
+                                "vmprof" % (s.version, VERSION_SPAN))
 
         if s.version >= VERSION_MODE_AWARE:
             mode = ord(fileobj.read(1))
@@ -216,7 +223,7 @@ class LogReader(object):
         cnt = self.read_word()
         bytes = self.read(cnt)
         if PY3:
-            return bytes.decode('utf-8')
+            return bytes.decode('utf-8', 'replace')
         return bytes
 
     def read_trace(self, depth):
@@ -337,7 +344,17 @@ class LogReader(object):
                     sample_time = self.read_s64()
                 trace.reverse()
                 weight = self.sample_weight(thread_id, sample_time)
+                s.sample_times.append(sample_time)
                 self.add_trace(trace, weight, thread_id, mem_in_kb)
+            elif marker == MARKER_SPAN:
+                subtype = ord(fileobj.read(1))
+                timestamp = self.read_s64()
+                span_id = self.read_word()
+                thread_id = self.read_word()
+                name = None
+                if subtype == SPAN_START:
+                    name = self.read_string()
+                self.add_span(subtype, timestamp, span_id, thread_id, name)
             elif marker == MARKER_VIRTUAL_IP or marker == MARKER_NATIVE_SYMBOLS:
                 unique_id = self.read_addr()
                 name = self.read_string()
@@ -362,6 +379,28 @@ class LogReader(object):
 
     def add_trace(self, trace, trace_count, thread_id, mem_in_kb):
         self.state.profiles.append((trace, trace_count, thread_id, mem_in_kb))
+
+    def add_span(self, subtype, timestamp, span_id, thread_id, name):
+        span = self.state.spans.get(span_id)
+        if span is None:
+            span = self.state.spans[span_id] = Span(span_id)
+        span.thread_id = thread_id
+        if subtype == SPAN_START:
+            span.name = name
+            span.start = timestamp
+        else:
+            span.stop = timestamp
+
+class Span(object):
+    """ A named interval, see vmprof.span().  start and stop are in the
+    clock of the sample timestamps, None if that record is missing.
+    thread_id is threading.get_ident() of the thread that wrote it. """
+    def __init__(self, id):
+        self.id = id
+        self.thread_id = None
+        self.name = None
+        self.start = None
+        self.stop = None
 
 class LogReaderDumpNative(LogReader):
     def setup(self):
@@ -405,6 +444,9 @@ class LogReaderDumpNative(LogReader):
     def add_virtual_ip(self, marker, unique_id, name):
         pass # do nothing, no need to save this data
 
+    def add_span(self, subtype, timestamp, span_id, thread_id, name):
+        pass
+
     def add_trace(self, trace, trace_count, thread_id, mem_in_kb):
         for addr in trace:
             if addr not in self.dedup:
@@ -432,6 +474,8 @@ class LogReaderState(ReaderState):
         self.n_samples = 0         # stack samples in the file
         self.expected_samples = 0  # timer periods those samples stand for
         self.lost_time = 0.0       # seconds cut off by max_sample_gap
+        self.sample_times = []     # per profile, None before VERSION_SAMPLE_TIME
+        self.spans = {}            # span id -> Span
 
 def _read_prof(fileobj, virtual_ips_only=False,
                max_sample_gap=DEFAULT_MAX_SAMPLE_GAP):
